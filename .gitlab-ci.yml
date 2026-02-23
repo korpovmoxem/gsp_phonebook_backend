@@ -1,0 +1,260 @@
+.deploy_template:
+  stage: deploy
+  image: docker-hub.$NEXUS_HOST/ubuntu:22.04
+  before_script:
+    - echo "deb $UBUNTU_REPOSITORY_URL jammy main restricted universe multiverse" > /etc/apt/sources.list
+    - echo "deb $UBUNTU_REPOSITORY_URL jammy-updates main restricted universe multiverse" >> /etc/apt/sources.list
+    - echo "deb $UBUNTU_REPOSITORY_URL jammy-security main restricted universe multiverse" >> /etc/apt/sources.list
+    - apt-get update && apt-get install -y openssh-client sshpass
+    - mkdir -p ~/.ssh
+    - echo -e "Host *\n\tStrictHostKeyChecking no\n\tUserKnownHostsFile /dev/null" > ~/.ssh/config
+
+    - |
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        IMAGE_TAG="$CI_COMMIT_BRANCH-$CI_COMMIT_TAG"
+      elif [ "$CI_COMMIT_BRANCH" = "main" ]; then
+        IMAGE_TAG="main"
+      elif [ "$CI_COMMIT_BRANCH" = "dev-deploy" ]; then
+        IMAGE_TAG="dev"
+      else
+        BRANCH_NAME=$(echo "$CI_COMMIT_BRANCH" | tr '/' '-')
+        IMAGE_TAG="$BRANCH_NAME"
+      fi
+
+  script:
+    - sshpass -p "$SERVER_PASSWORD" ssh $SERVER_LOGIN@$SERVER_IP "mkdir -p $DEPLOY_PATH"
+    - sshpass -p $SERVER_PASSWORD scp docker-compose.yml $SERVER_LOGIN@$SERVER_IP:$DEPLOY_PATH
+    - sshpass -p $SERVER_PASSWORD scp -r ./configs/ $SERVER_LOGIN@$SERVER_IP:$DEPLOY_PATH
+    - sshpass -p $SERVER_PASSWORD ssh $SERVER_LOGIN@$SERVER_IP "
+        cd $DEPLOY_PATH &&
+        export UBUNTU_REPOSITORY_URL=$UBUNTU_REPOSITORY_URL &&
+        export NEXUS_HOST=$NEXUS_HOST &&
+        export BACKEND_TAG=$IMAGE_TAG &&
+        export FRONTEND_TAG=$IMAGE_TAG &&
+        export DB_USER=$DB_USER &&
+        export DB_PASSWORD=$DB_PASSWORD &&
+        export DB_HOST=$DB_HOST &&
+        export DB_PORT=$DB_PORT &&
+        export DB_NAME=$DB_NAME &&
+        export REDIS_TIMEOUT=$REDIS_TIMEOUT &&
+        export REDIS_PASSWORD=$REDIS_PASSWORD &&
+        export REDIS_USER=$REDIS_USER &&
+        export REDIS_USER_PASSWORD=$REDIS_USER_PASSWORD &&
+        export SMTP_SERVER=$SMTP_SERVER &&
+        export SMTP_PORT=$SMTP_PORT &&
+        export SMTP_USER=$SMTP_USER &&
+        export SMTP_DISPLAY_NAME=$SMTP_DISPLAY_NAME &&
+        export SMTP_PASSWORD=$SMTP_PASSWORD &&
+        export STORAGE_ACCESS_KEY=$STORAGE_ACCESS_KEY &&
+        export STORAGE_SECRET_KEY=$STORAGE_SECRET_KEY &&
+        export STORAGE_URL=$STORAGE_URL &&
+        export BACKEND_WORKERS=24 &&
+        export DEPLOY_PATH=$DEPLOY_PATH &&
+        export BUCKET_CHANGELOG=$BUCKET_CHANGELOG &&
+        export KEYCLOAK_SERVER_URL=$KEYCLOAK_SERVER_URL &&
+        export KEYCLOAK_CLIENT_ID=$KEYCLOAK_CLIENT_ID &&
+        export KEYCLOAK_REALM_NAME=$KEYCLOAK_REALM_NAME &&
+        export KEYCLOAK_CLIENT_SECRET_KEY=$KEYCLOAK_CLIENT_SECRET_KEY &&
+        export DOMAIN_NAME=$DOMAIN_NAME &&
+        export BACKEND_URL=$BACKEND_URL &&
+        export ALLOWED_REDIRECT_HOSTS=$ALLOWED_REDIRECT_HOSTS &&
+        export OPENSEARCH_HOST=$OPENSEARCH_HOST &&
+        export OPENSEARCH_PORT=$OPENSEARCH_PORT &&
+        export OPENSEARCH_USER=$OPENSEARCH_USER &&
+        export OPENSEARCH_PASSWORD=$OPENSEARCH_PASSWORD &&
+        export OPENSEARCH_LOGS_INDEX=$OPENSEARCH_LOGS_INDEX &&
+        export OPENSEARCH_LOGS_SENDER_PERIOD=$OPENSEARCH_LOGS_SENDER_PERIOD &&
+        docker compose pull &&
+        docker compose up -d &&
+        docker compose ps
+      "
+
+
+services:
+  - docker-hub.$NEXUS_HOST/docker:dind
+
+stages:
+  - test
+  - build
+  - deploy
+
+variables:
+  DOCKER_TLS_CERTDIR: ""
+  DOCKER_HOST: tcp://docker:2375
+  DOCKER_DRIVER: overlay2
+
+cache:
+  paths:
+    - backend/__pycache__
+    - frontend/node_modules/
+
+before_script:
+  - echo "Подготовка среды..."
+  - echo "SKIP_TESTS = $SKIP_TESTS"
+
+test_backend:
+  stage: test
+  image: docker-hub.$NEXUS_HOST/ubuntu:22.04
+  rules:
+    - if: '$SKIP_BACKEND_TESTS == "true"'
+      when: never
+    - if: '$CI_COMMIT_BRANCH == "dev-deploy"'
+      changes:
+        - backend/**/*
+      when: on_success
+    - when: never
+  script:
+    - |
+      echo "deb $UBUNTU_REPOSITORY_URL jammy main restricted universe multiverse" > /etc/apt/sources.list
+      echo "deb $UBUNTU_REPOSITORY_URL jammy-updates main restricted universe multiverse" >> /etc/apt/sources.list
+      echo "deb $UBUNTU_REPOSITORY_URL jammy-security main restricted universe multiverse" >> /etc/apt/sources.list
+
+    - echo 'Acquire::GPGCheck "0";' > /etc/apt/apt.conf.d/01-no-gpg-check
+
+    - apt-get clean
+    - apt-get update
+
+    - apt-get install -y --no-install-recommends python3 python3-pip unixodbc-dev gcc g++ make libffi-dev libssl-dev build-essential curl ca-certificates
+
+    # Установка ODBC драйвера
+    - curl -k -sSL -o packages-microsoft-prod.deb "https://$NEXUS_HOST/repository/microsoft-ubuntu/config/ubuntu/22.04/packages-microsoft-prod.deb"
+    - dpkg -i packages-microsoft-prod.deb
+    - echo 'Acquire::https::Verify-Peer "false";' > /etc/apt/apt.conf.d/99-insecure-https
+    - echo "deb [arch=amd64,arm64,armhf signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://$NEXUS_HOST/repository/microsoft-ubuntu/ubuntu/22.04/prod  jammy main" | tee /etc/apt/sources.list.d/microsoft-prod.list > /dev/null
+    - apt-get update
+    - ACCEPT_EULA=Y apt-get install -y msodbcsql17
+    - echo 'export PATH="$PATH:/opt/mssql-tools/bin"' >> ~/.bashrc
+    - source ~/.bashrc
+
+    - pip install --trusted-host $NEXUS_HOST --index-url https://$NEXUS_HOST/repository/pip/simple  -r backend/requirements.txt
+
+    - pytest backend
+
+  artifacts:
+    reports:
+      junit: backend/*.xml
+
+test_frontend:
+  image: docker-hub.$NEXUS_HOST/node:22
+  stage: test
+  rules:
+    - if: '$SKIP_FRONTEND_TESTS == "true"'
+      when: never
+    - if: '$CI_COMMIT_BRANCH == "dev-deploy"'
+      changes:
+        - frontend/**/*
+      when: on_success
+    - when: never
+  script:
+    - npm config set registry https://$NEXUS_HOST/repository/npm-files/
+    - npm config set registry https://$NEXUS_HOST/repository/npm/
+    - npm config set strict-ssl false
+    - cd frontend
+    - npm install --legacy-peer-deps
+    - npm run test
+  artifacts:
+    reports:
+      junit: frontend/*.xml
+
+build_backend:
+  stage: build
+  image: docker-hub.$NEXUS_HOST/docker:28.3.3
+  rules:
+    - if: '$SKIP_BUILD == "true"'
+      when: never
+    - if: '$CI_COMMIT_BRANCH == "dev-deploy"'
+      changes:
+        - backend/**/*
+      when: on_success
+    - when: never
+  services:
+    - name: docker-hub.$NEXUS_HOST/docker:28.3.3-dind
+      alias: docker
+      command:
+        [
+          "dockerd",
+          "--host=tcp://0.0.0.0:2375",
+          "--insecure-registry=phonebook.$NEXUS_HOST",
+          "--insecure-registry=docker-hub.$NEXUS_HOST",
+        ]
+  before_script:
+    - |
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        IMAGE_TAG="$CI_COMMIT_BRANCH-$CI_COMMIT_TAG"
+      elif [ "$CI_COMMIT_BRANCH" = "main" ]; then
+        IMAGE_TAG="dev"
+      elif [ "$CI_COMMIT_BRANCH" = "dev-deploy" ]; then
+        IMAGE_TAG="dev"
+      else
+        BRANCH_NAME=$(echo "$CI_COMMIT_BRANCH" | tr '/' '-')
+        IMAGE_TAG="$BRANCH_NAME"
+      fi
+  script:
+    - docker login -u $CI_REGISTRY_PASSWORD -p $CI_REGISTRY_USER phonebook.$NEXUS_HOST
+    - docker build -t phonebook.$NEXUS_HOST/phonebook/backend:$IMAGE_TAG backend
+    - docker push phonebook.$NEXUS_HOST/phonebook/backend:$IMAGE_TAG
+
+build_frontend:
+  stage: build
+  image: docker-hub.$NEXUS_HOST/docker:28.3.3
+  rules:
+    - if: '$SKIP_BUILD == "true"'
+      when: never
+    - if: '$CI_COMMIT_BRANCH == "dev-deploy"'
+      changes:
+        - frontend/**/*
+      when: on_success
+    - when: never
+  services:
+    - name: docker-hub.$NEXUS_HOST/docker:28.3.3-dind
+      alias: docker
+      command:
+        [
+          "dockerd",
+          "--host=tcp://0.0.0.0:2375",
+          "--insecure-registry=phonebook.$NEXUS_HOST",
+          "--insecure-registry=docker-hub.$NEXUS_HOST",
+        ]
+  before_script:
+    - |
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        IMAGE_TAG="$CI_COMMIT_BRANCH-$CI_COMMIT_TAG"
+      elif [ "$CI_COMMIT_BRANCH" = "main" ]; then
+        IMAGE_TAG="dev"
+      elif [ "$CI_COMMIT_BRANCH" = "dev-deploy" ]; then
+        IMAGE_TAG="dev"
+      else
+        BRANCH_NAME=$(echo "$CI_COMMIT_BRANCH" | tr '/' '-')
+        IMAGE_TAG="$BRANCH_NAME"
+      fi
+  script:
+    - docker login -u $CI_REGISTRY_PASSWORD -p $CI_REGISTRY_USER phonebook.$NEXUS_HOST
+    - docker build -t phonebook.$NEXUS_HOST/phonebook/frontend:$IMAGE_TAG frontend
+    - docker push phonebook.$NEXUS_HOST/phonebook/frontend:$IMAGE_TAG
+
+deploy_test:
+  extends: .deploy_template
+  variables:
+    DEPLOY_PATH: /opt/phonebook-test
+    SERVER_LOGIN: $TEST_SERVER_LOGIN
+    SERVER_IP: $TEST_SERVER_IP
+    SERVER_PASSWORD: $TEST_SERVER_PASSWORD
+    BUCKET_CHANGELOG: $BUCKET_CHANGELOG_TEST
+  environment:
+    name: test
+  only:
+    - dev-deploy
+
+
+deploy_prod:
+  extends: .deploy_template
+  variables:
+    DEPLOY_PATH: /opt/phonebook
+    SERVER_LOGIN: $PROD_SERVER_LOGIN
+    SERVER_IP: $PROD_SERVER_IP
+    SERVER_PASSWORD: $PROD_SERVER_PASSWORD
+    BUCKET_CHANGELOG: $BUCKET_CHANGELOG
+  environment:
+    name: prod
+  only:
+    - main
